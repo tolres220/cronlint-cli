@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
+import json
+import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
 
 MONTH_NAMES = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -112,3 +117,94 @@ def parse_line(text, line_no):
         frozenset(dow),
         command,
     )
+
+
+def load_file(path):
+    """Return (jobs, errors) for a crontab file."""
+    text = Path(path).read_text(encoding="utf-8")
+    jobs, errors = [], []
+    for number, line in enumerate(text.splitlines(), start=1):
+        try:
+            job = parse_line(line, number)
+        except CronlintError as exc:
+            errors.append({"line": number, "reason": str(exc), "text": line.strip()})
+            continue
+        if job is not None:
+            jobs.append(job)
+    return jobs, errors
+
+
+def find_overlaps(jobs, start, window):
+    """Report every pair of jobs that share a firing minute in the window."""
+    commands = {job.line_no: job.command for job in jobs}
+    hits = {}
+    for offset in range(window):
+        moment = start + timedelta(minutes=offset)
+        active = [job for job in jobs if job.fires_at(moment)]
+        for index, first in enumerate(active):
+            for second in active[index + 1:]:
+                key = (first.line_no, second.line_no)
+                hits.setdefault(key, moment)
+    return [
+        {
+            "lines": [key[0], key[1]],
+            "commands": [commands[key[0]], commands[key[1]]],
+            "first_hit": moment.isoformat(timespec="minutes"),
+        }
+        for key, moment in sorted(hits.items())
+    ]
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="cronlint",
+        description="Validate crontab fields and flag schedules that collide.",
+    )
+    parser.add_argument("crontab", type=Path, help="path to the crontab file")
+    parser.add_argument(
+        "--window",
+        type=int,
+        default=60,
+        help="minutes to scan for collisions (default: 60)",
+    )
+    parser.add_argument("--start", help="ISO timestamp for the first scanned minute")
+    parser.add_argument("--json", action="store_true", help="emit a JSON report")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.window < 1:
+        print("window must be at least 1 minute", file=sys.stderr)
+        return 2
+    if args.start:
+        start = datetime.fromisoformat(args.start)
+    else:
+        start = datetime.now().replace(second=0, microsecond=0)
+    jobs, errors = load_file(args.crontab)
+    overlaps = find_overlaps(jobs, start, args.window)
+    if args.json:
+        report = {
+            "window": args.window,
+            "jobs": len(jobs),
+            "errors": errors,
+            "overlaps": overlaps,
+        }
+        print(json.dumps(report, indent=2))
+    else:
+        for item in errors:
+            print("line %d: %s" % (item["line"], item["reason"]))
+        for item in overlaps:
+            print(
+                "overlap: lines %d and %d at %s"
+                % (item["lines"][0], item["lines"][1], item["first_hit"])
+            )
+        print(
+            "%d jobs, %d errors, %d overlaps in %d minutes"
+            % (len(jobs), len(errors), len(overlaps), args.window)
+        )
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
